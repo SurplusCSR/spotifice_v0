@@ -4,12 +4,14 @@ from media_provider import main as provider_main
 from media_render import Spotifice
 from media_render import main as render_main
 from metadata import identify
+from time import monotonic, sleep
 
 from gst_player import GstPlayer
 
 from .icetest import IceTestCase
 
 MEDIA = Path('test/media')
+PLAYLISTS = Path('test/playlists')
 
 
 class TestRender(IceTestCase):
@@ -22,7 +24,9 @@ class TestRender(IceTestCase):
         provider_props = {
             'Spotifice.MediaProviderAdapter.Endpoints': f'tcp -p {self.provider_port}',
             'Spotifice.MediaProvider.Content': str(MEDIA),
+            'Spotifice.MediaProvider.Playlists': str(PLAYLISTS),
             'Spotifice.MediaProvider.Identity': self.provider_identity
+
         }
         provider_strprx = f'{self.provider_identity}:tcp -p {self.provider_port} -t 500'
         self.create_server(provider_main, provider_props)
@@ -93,3 +97,360 @@ class PlaybackTestsBase(TestRender):
         self.sut.load_track(identify(MEDIA / '2s.mp3'))
 
         self.assertEqual(self.sut.get_current_track().id, identify(MEDIA / '2s.mp3'))
+
+    def test_load_playlist(self):
+        self.bind()
+
+        self.sut.load_playlist("test-playlist")
+
+        self.assertEqual(
+            self.sut.get_current_track().id,
+            identify(MEDIA / '1s.mp3')
+        )
+
+    def test_next_track_in_playlist(self):
+        self.bind()
+        self.sut.load_playlist("test-playlist")
+
+        self.sut.next()
+
+        self.assertEqual(
+            self.sut.get_current_track().id,
+            identify(MEDIA / '2s.mp3')
+        )
+
+    def test_previous_track_in_playlist(self):
+        self.bind()
+        self.sut.load_playlist("test-playlist")
+
+        self.sut.next()
+        self.sut.previous()
+
+        self.assertEqual(
+            self.sut.get_current_track().id,
+            identify(MEDIA / '1s.mp3')
+        )
+
+    def test_repeat_playlist(self):
+        self.bind()
+        self.sut.load_playlist("test-playlist")
+
+        self.sut.next()
+        self.sut.next()
+
+        self.sut.set_repeat(True)
+        self.sut.next()
+
+        self.assertEqual(
+            self.sut.get_current_track().id,
+            identify(MEDIA / '1s.mp3')
+        )
+
+    def test_next_on_last_track_without_repeat_does_nothing(self):
+        self.bind()
+        self.sut.load_playlist("test-playlist")
+
+        self.sut.next()
+        self.sut.next()
+        self.sut.next()
+
+        self.assertEqual(
+            self.sut.get_current_track().id,
+            identify(MEDIA / '4s.mp3')
+        )
+
+    def test_previous_on_first_track_does_nothing_even_with_repeat(self):
+        self.bind()
+        self.sut.load_playlist("test-playlist")
+        self.sut.set_repeat(True)
+
+        self.sut.previous()
+
+        self.assertEqual(
+            self.sut.get_current_track().id,
+            identify(MEDIA / '1s.mp3')
+        )
+
+    def test_load_track_discards_playlist(self):
+        self.bind()
+        self.sut.load_playlist("test-playlist")
+
+        self.sut.load_track(identify(MEDIA / '4s.mp3'))
+        self.sut.next()
+
+        self.assertEqual(
+            self.sut.get_current_track().id,
+            identify(MEDIA / '4s.mp3')
+        )
+
+    def test_bind_media_provider_discards_playlist(self):
+        self.bind()
+        self.sut.load_playlist("test-playlist")
+
+        self.bind()
+        self.sut.next()
+
+        self.assertEqual(
+            self.sut.get_current_track().id,
+            identify(MEDIA / '1s.mp3')
+        )
+
+    def test_unbind_media_provider_discards_playlist(self):
+        self.bind()
+        self.sut.load_playlist("test-playlist")
+
+        self.sut.unbind_media_provider()
+        self.bind()
+
+        self.sut.next()
+
+        self.assertEqual(
+            self.sut.get_current_track().id,
+            identify(MEDIA / '1s.mp3')
+        )
+
+    def test_load_playlist_wrong_id_keeps_current_track(self):
+        self.bind()
+        self.sut.load_track(identify(MEDIA / '2s.mp3'))
+
+        with self.assertRaises(Spotifice.PlaylistError):
+            self.sut.load_playlist("playlist-does-not-exist")
+
+        self.assertEqual(
+            self.sut.get_current_track().id,
+            identify(MEDIA / '2s.mp3')
+        )
+
+    def test_load_empty_playlist_keeps_current_track(self):
+        self.bind()
+        self.sut.load_track(identify(MEDIA / '2s.mp3'))
+
+        with self.assertRaises(Spotifice.PlaylistError):
+            self.sut.load_playlist("empty-playlist")
+
+        self.assertEqual(
+            self.sut.get_current_track().id,
+            identify(MEDIA / '2s.mp3')
+        )
+
+    def test_automatically_plays_next_track(self):
+        self.bind()
+        self.sut.load_playlist("test-playlist")
+        self.sut.play()
+
+        # Esperamos a que 1s termine y se cargue 2s automáticamente.
+        deadline = monotonic() + 3
+
+        while monotonic() < deadline:
+            if self.sut.get_current_track().id == identify(MEDIA / '2s.mp3'):
+                break
+            sleep(0.1)
+
+        self.assertEqual(
+            self.sut.get_current_track().id,
+            identify(MEDIA / '2s.mp3')
+        )
+
+        # Para demostrar que 2s realmente está reproduciéndose,
+        # esperamos a que termine y avance automáticamente a 4s.
+        deadline = monotonic() + 4
+
+        while monotonic() < deadline:
+            if self.sut.get_current_track().id == identify(MEDIA / '4s.mp3'):
+                break
+            sleep(0.1)
+
+        self.assertEqual(
+            self.sut.get_current_track().id,
+            identify(MEDIA / '4s.mp3')
+        )
+
+    def test_last_track_stops_when_exhausted_without_repeat(self):
+        self.bind()
+        self.sut.load_playlist("test-playlist")
+
+        self.sut.next()
+        self.sut.next()
+        self.sut.play()
+
+        sleep(5)
+
+        self.assertEqual(
+            self.sut.get_current_track().id,
+            identify(MEDIA / '4s.mp3')
+        )
+
+        self.sut.play()
+
+    def test_last_track_repeats_automatically(self):
+        self.bind()
+        self.sut.load_playlist("test-playlist")
+
+        self.sut.next()
+        self.sut.next()
+        self.sut.set_repeat(True)
+        self.sut.play()
+
+        # Esperamos a que la última pista termine y vuelva a la primera.
+        deadline = monotonic() + 6
+
+        while monotonic() < deadline:
+            if self.sut.get_current_track().id == identify(MEDIA / '1s.mp3'):
+                break
+            sleep(0.1)
+
+        self.assertEqual(
+            self.sut.get_current_track().id,
+            identify(MEDIA / '1s.mp3')
+        )
+
+        # Si realmente sigue reproduciendo automáticamente,
+        # después de 1s.mp3 debería avanzar también a 2s.mp3.
+        deadline = monotonic() + 4
+
+        while monotonic() < deadline:
+            if self.sut.get_current_track().id == identify(MEDIA / '2s.mp3'):
+                break
+            sleep(0.1)
+
+        self.assertEqual(
+            self.sut.get_current_track().id,
+            identify(MEDIA / '2s.mp3')
+        )
+
+    def test_load_playlist_while_playing_keeps_playing(self):
+        self.bind()
+        self.sut.load_track(identify(MEDIA / '4s.mp3'))
+        self.sut.play()
+
+        self.sut.load_playlist("test-playlist")
+
+        self.assertEqual(
+            self.sut.get_current_track().id,
+            identify(MEDIA / '1s.mp3')
+        )
+
+        with self.assertRaises(Spotifice.PlayerError):
+            self.sut.play()
+
+    def test_next_while_playing_keeps_playing(self):
+        self.bind()
+        self.sut.load_playlist("test-playlist")
+        self.sut.play()
+
+        self.sut.next()
+
+        self.assertEqual(
+            self.sut.get_current_track().id,
+            identify(MEDIA / '2s.mp3')
+        )
+
+        with self.assertRaises(Spotifice.PlayerError):
+            self.sut.play()
+
+    def test_previous_while_playing_keeps_playing(self):
+        self.bind()
+        self.sut.load_playlist("test-playlist")
+
+        self.sut.next()
+        self.sut.play()
+
+        self.sut.previous()
+
+        self.assertEqual(
+            self.sut.get_current_track().id,
+            identify(MEDIA / '1s.mp3')
+        )
+
+        with self.assertRaises(Spotifice.PlayerError):
+            self.sut.play()
+
+    def test_next_and_previous_without_playlist_do_nothing(self):
+        self.bind()
+        self.sut.load_track(identify(MEDIA / '2s.mp3'))
+
+        self.sut.next()
+        self.sut.previous()
+
+        self.assertEqual(
+            self.sut.get_current_track().id,
+            identify(MEDIA / '2s.mp3')
+        )
+
+
+    def test_repeat_can_be_enabled_before_loading_playlist(self):
+        self.bind()
+
+        self.sut.set_repeat(True)
+        self.sut.load_playlist("test-playlist")
+
+        self.sut.next()
+        self.sut.next()
+        self.sut.next()
+
+        self.assertEqual(
+            self.sut.get_current_track().id,
+            identify(MEDIA / '1s.mp3')
+        )
+
+
+    def test_repeat_can_be_disabled(self):
+        self.bind()
+        self.sut.load_playlist("test-playlist")
+
+        self.sut.set_repeat(True)
+        self.sut.set_repeat(False)
+
+        self.sut.next()
+        self.sut.next()
+        self.sut.next()
+
+        self.assertEqual(
+            self.sut.get_current_track().id,
+            identify(MEDIA / '4s.mp3')
+        )
+
+
+    def test_load_playlist_while_stopped_keeps_stopped(self):
+        self.bind()
+
+        self.sut.load_playlist("test-playlist")
+
+        self.sut.play()
+
+    def test_next_while_stopped_keeps_stopped(self):
+        self.bind()
+        self.sut.load_playlist("test-playlist")
+
+        self.sut.next()
+
+        self.assertEqual(
+            self.sut.get_current_track().id,
+            identify(MEDIA / '2s.mp3')
+        )
+
+        self.sut.play()
+
+    def test_previous_while_stopped_keeps_stopped(self):
+        self.bind()
+        self.sut.load_playlist("test-playlist")
+
+        self.sut.next()
+        self.sut.previous()
+
+        self.assertEqual(
+            self.sut.get_current_track().id,
+            identify(MEDIA / '1s.mp3')
+        )
+
+        self.sut.play()
+
+    def test_unbind_media_provider_stops_playback(self):
+        self.bind()
+        self.sut.load_track(identify(MEDIA / '4s.mp3'))
+        self.sut.play()
+
+        self.sut.unbind_media_provider()
+        self.bind()
+
+        self.sut.play()

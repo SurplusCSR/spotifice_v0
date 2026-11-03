@@ -1,0 +1,8 @@
+{
+    "id": "empty-playlist",
+    "name": "Empty Playlist",
+    "description": "Empty playlist for tests",
+    "owner": "Test",
+    "created_at": "25-05-2011",
+    "track_ids": []
+}

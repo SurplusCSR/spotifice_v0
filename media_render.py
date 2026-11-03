@@ -13,7 +13,7 @@ from Ice import identityToString as id2str
 
 from gst_player import GstPlayer
 
-Ice.loadSlice(f'-I{Ice.getSliceDir()} spotifice_v0.ice')
+Ice.loadSlice(f'-I{Ice.getSliceDir()} spotifice_v2.ice')
 import Spotifice  # type: ignore # noqa: E402
 
 logging.basicConfig(level=logging.INFO)
@@ -25,6 +25,9 @@ class MediaRenderI(Spotifice.MediaRender):
         self.player = player
         self.provider = None
         self.current_track = None
+        self.current_playlist = None
+        self.current_playlist_index = None
+        self.repeat = False
 
     def ensure_player_stopped(self):
         if self.player.is_playing():
@@ -44,6 +47,9 @@ class MediaRenderI(Spotifice.MediaRender):
             raise Spotifice.BadReference(reason=f"MediaProvider not reachable: {e}")
 
         self.provider = media_provider
+        self.current_playlist = None
+        self.current_playlist_index = None
+
         logger.info(f"Bound to MediaProvider '{id2str(media_provider.ice_getIdentity())}'")
 
     def unbind_media_provider(self, current=None):
@@ -52,10 +58,36 @@ class MediaRenderI(Spotifice.MediaRender):
         except Spotifice.PlayerError as e:
             logger.error(f"Unbinding despite stop failure: {e.reason}")
 
+        self.current_playlist = None
+        self.current_playlist_index = None
         self.provider = None
         logger.info("Unbound MediaProvider")
 
     # --- ContentManager ---
+
+    def load_playlist(self, playlist_id, current=None):
+        self.ensure_provider_bound()
+
+        playlist = self.provider.get_playlist(playlist_id)
+
+        if not playlist.track_ids:
+            raise Spotifice.PlaylistError(
+                playlist_id,
+                "Playlist is empty"
+            )
+
+        first_track = self.provider.get_track_info(
+            playlist.track_ids[0]
+        )
+
+        with self.keep_playing_state(current):
+            self.current_playlist = playlist
+            self.current_playlist_index = 0
+            self.current_track = first_track
+
+        logger.info(
+            f"Current playlist set to: {self.current_playlist.name}"
+        )
 
     def load_track(self, track_id, current=None):
         self.ensure_provider_bound()
@@ -63,6 +95,8 @@ class MediaRenderI(Spotifice.MediaRender):
         try:
             with self.keep_playing_state(current):
                 self.current_track = self.provider.get_track_info(track_id)
+                self.current_playlist = None
+                self.current_playlist_index = None
 
             logger.info(f"Current track set to: {self.current_track.title}")
 
@@ -86,6 +120,9 @@ class MediaRenderI(Spotifice.MediaRender):
             if playing:
                 self.play(current)
 
+    def set_repeat(self, enabled, current=None):
+        self.repeat = enabled
+
     def play(self, current=None):
         assert current, "remote invocation required"
 
@@ -102,7 +139,11 @@ class MediaRenderI(Spotifice.MediaRender):
             logger.error(f"Error starting stream: {e.reason}")
             raise Spotifice.StreamError(reason="Strean setup failed")
 
-        self.player.play(self.chunk_reader(current.id))
+        self.player.play(
+            self.chunk_reader(current.id),
+            lambda: self.on_track_exhausted(current.id)
+        )
+
         if not self.player.confirm_play_starts():
             raise Spotifice.PlayerError(reason="Failed to confirm playback")
 
@@ -119,6 +160,40 @@ class MediaRenderI(Spotifice.MediaRender):
 
         return read_chunk
 
+    def on_track_exhausted(self, render_id):
+        if self.provider:
+            self.provider.close_stream(render_id)
+
+        if self.current_playlist is None:
+            return
+
+        next_index = self.current_playlist_index + 1
+
+        if next_index >= len(self.current_playlist.track_ids):
+            if not self.repeat:
+                return
+
+            next_index = 0
+
+        track_id = self.current_playlist.track_ids[next_index]
+        self.current_track = self.provider.get_track_info(track_id)
+        self.current_playlist_index = next_index
+
+        self.provider.open_stream(
+            render_id,
+            self.current_track.id
+        )
+
+        self.player.play(
+            self.chunk_reader(render_id),
+            lambda: self.on_track_exhausted(render_id)
+        )
+
+        if not self.player.confirm_play_starts():
+            raise Spotifice.PlayerError(
+                reason="Failed to confirm playback"
+            )
+
     def stop(self, current=None):
         if self.provider and current:
             self.provider.close_stream(current.id)
@@ -127,6 +202,41 @@ class MediaRenderI(Spotifice.MediaRender):
             raise Spotifice.PlayerError(reason="Failed to confirm stop")
 
         logger.info("Stopped")
+
+    def next(self, current=None):
+        if self.current_playlist is None:
+            return
+
+        next_index = self.current_playlist_index + 1
+
+        if next_index >= len(self.current_playlist.track_ids):
+            if not self.repeat:
+                return
+
+            next_index = 0
+
+        track_id = self.current_playlist.track_ids[next_index]
+        next_track = self.provider.get_track_info(track_id)
+
+        with self.keep_playing_state(current):
+            self.current_playlist_index = next_index
+            self.current_track = next_track
+
+    def previous(self, current=None):
+        if self.current_playlist is None:
+            return
+
+        if self.current_playlist_index == 0:
+            return
+
+        previous_index = self.current_playlist_index - 1
+
+        track_id = self.current_playlist.track_ids[previous_index]
+        previous_track = self.provider.get_track_info(track_id)
+
+        with self.keep_playing_state(current):
+            self.current_playlist_index = previous_index
+            self.current_track = previous_track
 
 
 def shutdown_on_interrupt(ic):

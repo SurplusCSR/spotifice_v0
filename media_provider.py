@@ -5,9 +5,12 @@ import signal
 import sys
 import threading
 import uuid
+import json
+
 from collections import namedtuple
 from pathlib import Path
 from time import sleep
+from datetime import datetime
 
 import Ice
 from Ice import identityToString as id2str
@@ -15,7 +18,7 @@ from Ice import identityToString as id2str
 import metadata
 from gst_transcoder import GstTranscoder
 
-Ice.loadSlice(f'-I{Ice.getSliceDir()} spotifice_v0.ice')
+Ice.loadSlice(f'-I{Ice.getSliceDir()} spotifice_v2.ice')
 import Spotifice  # type: ignore # noqa: E402
 
 logging.basicConfig(level=logging.INFO)
@@ -47,11 +50,55 @@ class StreamedFile:
 
 
 class MediaProviderI(Spotifice.MediaProvider):
-    def __init__(self, media_dir):
+    def __init__(self, media_dir, playlists_dir):
         self.media_dir = Path(media_dir)
+        self.playlists_dir = Path(playlists_dir)
         self.tracks = {}  # track_id -> LocalTrack
+        self.playlists = {}
         self.active_streams = {}  # media_render_id -> StreamedFile
         self.load_media()
+        self.load_playlists()
+
+    def load_playlists(self):
+        if not self.playlists_dir.exists():
+            logger.info("Playlist directory not found")
+            return
+
+        for filepath in sorted(self.playlists_dir.iterdir()):
+            if not filepath.is_file() or filepath.suffix.lower() != ".playlist":
+                continue
+
+            try:
+                with filepath.open() as file:
+                    data = json.load(file)
+
+                valid_track_ids = [
+                    track_id
+                    for track_id in data["track_ids"]
+                    if track_id in self.tracks
+                ]
+
+                created_at = int(
+                    datetime.strptime(
+                        data["created_at"],
+                        "%d-%m-%Y"
+                    ).timestamp()
+                )
+
+                playlist = Spotifice.Playlist(
+                    id=data["id"],
+                    name=data["name"],
+                    description=data["description"],
+                    owner=data["owner"],
+                    created_at=created_at,
+                    track_ids=valid_track_ids
+                )
+
+                self.playlists[playlist.id] = playlist
+
+            except Exception as e:
+                logger.warning(f"Skipping '{filepath.name}': {e}")
+                continue
 
     def get_track(self, track_id):
         try:
@@ -86,6 +133,20 @@ class MediaProviderI(Spotifice.MediaProvider):
 
     def get_track_info(self, track_id, current=None):
         return self.get_track(track_id).info
+
+    # ---- PlaylistManager ----
+
+    def get_all_playlists(self, current=None):
+        return list(self.playlists.values())
+
+    def get_playlist(self, playlist_id, current=None):
+        try:
+            return self.playlists[playlist_id]
+        except KeyError:
+            raise Spotifice.PlaylistError(
+                playlist_id,
+                "Playlist not found"
+            )
 
     # ---- StreamManager ----
     def open_stream(self, render_id, track_id, current=None):
@@ -142,8 +203,15 @@ def main(ic):
     identity = properties.getPropertyWithDefault(
         'Spotifice.MediaProvider.Identity',  str(uuid.uuid1()))
     media_dir = properties.getPropertyWithDefault(
-        'Spotifice.MediaProvider.Content', 'media')
-    servant = MediaProviderI(Path(media_dir))
+    'Spotifice.MediaProvider.Content', 'media')
+
+    playlists_dir = properties.getPropertyWithDefault(
+        'Spotifice.MediaProvider.Playlists', 'playlists')
+
+    servant = MediaProviderI(
+        Path(media_dir),
+        Path(playlists_dir)
+    )
 
     adapter = ic.createObjectAdapter("Spotifice.MediaProviderAdapter")
     proxy = adapter.add(servant, ic.stringToIdentity(identity))
