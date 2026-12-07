@@ -65,3 +65,6 @@ coverage.xml
 *.mp3
 !test/media/
 !test/media/*.mp3
+
+# IceStorm database
+/db/

@@ -15,8 +15,9 @@ from Ice import identityToString as id2str
 import metadata
 from gst_transcoder import GstTranscoder
 
-Ice.loadSlice(f'-I{Ice.getSliceDir()} spotifice_v0.ice')
+Ice.loadSlice(f'-I{Ice.getSliceDir()} spotifice_v6.ice')
 import Spotifice  # type: ignore # noqa: E402
+from discovery import run_announcements  # noqa: E402
 
 logging.basicConfig(level=logging.INFO)
 logger = logging.getLogger("MediaProvider")
@@ -151,8 +152,7 @@ def main(ic):
 
     adapter.activate()
 
-    while not ic.isShutdown():
-        sleep(0.5)
+    run_announcements(ic, proxy)
 
     logger.info("Server shutdown")
 
