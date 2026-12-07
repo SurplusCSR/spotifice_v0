@@ -1,4 +1,5 @@
 from pathlib import Path
+from time import monotonic, sleep
 
 import Ice
 from media_provider import Spotifice, main
@@ -12,12 +13,14 @@ MEDIA = Path('test/media')
 class TestProvider(IceTestCase):
     provider_port = 10000
     provider_identity = 'mediaProvider0'
+    session_timeout = 300
 
     def setUp(self):
         provider_props = {
             'Spotifice.MediaProviderAdapter.Endpoints': f'tcp -p {self.provider_port}',
             'Spotifice.MediaProvider.Content': str(MEDIA),
             'Spotifice.MediaProvider.UsersFile': 'test/users-fixture.json',
+            'Spotifice.MediaProvider.SessionTimeoutSecs': str(self.session_timeout),
             'Spotifice.MediaProvider.Identity': self.provider_identity
         }
         provider_strprx = f'{self.provider_identity}:tcp -p {self.provider_port} -t 500'
@@ -53,7 +56,7 @@ class DummyRender(Spotifice.MediaRender):
     pass
 
 
-class SecureSessionTests(TestProvider):
+class SessionFixture(TestProvider):
     def setUp(self):
         super().setUp()
         self.render = Spotifice.MediaRenderPrx.uncheckedCast(
@@ -71,6 +74,7 @@ class SecureSessionTests(TestProvider):
         self.addCleanup(cleanup)
         return session
 
+class SecureSessionTests(SessionFixture):
     def test_authentication(self):
         session = self.session()
         self.assertEqual(session.ice_id(), '::Spotifice::SecureStreamManager')
@@ -157,3 +161,85 @@ class SecureSessionTests(TestProvider):
             self.fail('Stream did not reach end of track')
         with self.assertRaises(Spotifice.StreamError):
             session.get_chunk(1024)
+
+
+class SessionLeaseTests(SessionFixture):
+    session_timeout = 1
+
+    def wait_until(self, predicate, timeout=3):
+        deadline = monotonic() + timeout
+        while monotonic() < deadline:
+            if predicate():
+                return
+            sleep(0.03)
+        self.assertTrue(predicate(), 'Condition not reached before timeout')
+
+    def test_alive_and_valid_after_authentication(self):
+        session = self.session()
+        self.assertTrue(session.is_alive())
+        self.assertTrue(self.sut.is_valid_session(session))
+
+    def test_closed_session_is_invalid(self):
+        session = self.session()
+        session.close()
+        self.assertFalse(self.sut.is_valid_session(session))
+        with self.assertRaises(Ice.ObjectNotExistException):
+            session.is_alive()
+
+    def test_null_session(self):
+        with self.assertRaises(Spotifice.BadReference):
+            self.sut.is_valid_session(None)
+
+    def test_abandoned_session_is_removed(self):
+        session = self.session()
+        self.wait_until(lambda: not self.sut.is_valid_session(session))
+
+        def removed():
+            try:
+                session.ice_ping()
+            except Ice.ObjectNotExistException:
+                return True
+            return False
+
+        self.wait_until(removed)
+
+    def test_renew_keeps_session_alive(self):
+        session = self.session()
+        deadline = monotonic() + 1.7 * self.session_timeout
+        while monotonic() < deadline:
+            sleep(0.2 * self.session_timeout)
+            session.renew()
+        self.assertTrue(self.sut.is_valid_session(session))
+
+    def test_queries_do_not_renew(self):
+        session = self.session()
+        deadline = monotonic() + 2 * self.session_timeout
+        while monotonic() < deadline:
+            try:
+                if not session.is_alive():
+                    break
+                session.get_user_info()
+            except Ice.ObjectNotExistException:
+                break
+            sleep(0.05)
+        self.assertFalse(self.sut.is_valid_session(session))
+
+    def test_streaming_renews_session(self):
+        session = self.session()
+        track = identify(MEDIA / '4s.mp3')
+        deadline = monotonic() + 1.7 * self.session_timeout
+        while monotonic() < deadline:
+            session.open_stream(track)
+            self.assertTrue(session.get_chunk(1024))
+            session.close_stream()
+            sleep(0.2 * self.session_timeout)
+        self.assertTrue(self.sut.is_valid_session(session))
+
+    def test_get_chunk_renews_session(self):
+        session = self.session()
+        session.open_stream(identify(MEDIA / '4s.mp3'))
+        deadline = monotonic() + 1.5 * self.session_timeout
+        while monotonic() < deadline:
+            self.assertTrue(session.get_chunk(256))
+            sleep(0.2 * self.session_timeout)
+        self.assertTrue(self.sut.is_valid_session(session))

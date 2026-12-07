@@ -1,4 +1,5 @@
 from pathlib import Path
+from time import monotonic, sleep
 
 import Ice
 
@@ -19,12 +20,15 @@ class TestRender(IceTestCase):
     provider_identity = 'mediaProvider0'
     render_port = 10001
     render_identity = 'mediaRender0'
+    session_timeout = 300
+    session_renew_secs = 60
 
     def setUp(self):
         provider_props = {
             'Spotifice.MediaProviderAdapter.Endpoints': f'tcp -p {self.provider_port}',
             'Spotifice.MediaProvider.Content': str(MEDIA),
             'Spotifice.MediaProvider.UsersFile': 'test/users-fixture.json',
+            'Spotifice.MediaProvider.SessionTimeoutSecs': str(self.session_timeout),
             'Spotifice.MediaProvider.Identity': self.provider_identity
         }
         provider_strprx = f'{self.provider_identity}:tcp -p {self.provider_port} -t 500'
@@ -36,7 +40,8 @@ class TestRender(IceTestCase):
 
         render_props = {
             'Spotifice.MediaRenderAdapter.Endpoints': f'tcp -p {self.render_port}',
-            'Spotifice.MediaRender.Identity': self.render_identity
+            'Spotifice.MediaRender.Identity': self.render_identity,
+            'Spotifice.MediaRender.SessionRenewSecs': str(self.session_renew_secs)
         }
         render_strprx = f'{self.render_identity}:tcp -p {self.render_port} -t 500'
         self.create_server(render_main, render_props, player)
@@ -134,3 +139,39 @@ class SessionBindingTests(TestRender):
             self.sut.play()
         with self.assertRaises(Spotifice.StreamError):
             self.stream_mngr.get_chunk(1024)
+
+
+class RenderLeaseTests(TestRender):
+    session_timeout = 1
+    session_renew_secs = 0.2
+
+    def wait_until(self, predicate, timeout=3):
+        deadline = monotonic() + timeout
+        while monotonic() < deadline:
+            if predicate():
+                return
+            sleep(0.03)
+        self.assertTrue(predicate(), 'Condition not reached before timeout')
+
+    def test_bound_stopped_render_renews_session(self):
+        self.bind()
+        sleep(1.7 * self.session_timeout)
+        self.assertTrue(self.provider.is_valid_session(self.stream_mngr))
+
+    def test_unbound_render_no_longer_renews_session(self):
+        self.bind()
+        self.sut.unbind_media_provider()
+        self.wait_until(lambda: not self.provider.is_valid_session(self.stream_mngr))
+
+    def test_render_unbinds_when_session_is_destroyed(self):
+        self.bind()
+        self.stream_mngr.close()
+
+        def unbound():
+            try:
+                self.sut.load_track(identify(MEDIA / '2s.mp3'))
+            except Spotifice.BadReference:
+                return True
+            return False
+
+        self.wait_until(unbound)
