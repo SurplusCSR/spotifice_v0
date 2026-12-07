@@ -13,7 +13,7 @@ from Ice import identityToString as id2str
 
 from gst_player import GstPlayer
 
-Ice.loadSlice(f'-I{Ice.getSliceDir()} spotifice_v0.ice')
+Ice.loadSlice(f'-I{Ice.getSliceDir()} spotifice_v3.ice')
 import Spotifice  # type: ignore # noqa: E402
 
 logging.basicConfig(level=logging.INFO)
@@ -24,6 +24,7 @@ class MediaRenderI(Spotifice.MediaRender):
     def __init__(self, player):
         self.player = player
         self.provider = None
+        self.stream_manager = None
         self.current_track = None
 
     def ensure_player_stopped(self):
@@ -31,20 +32,29 @@ class MediaRenderI(Spotifice.MediaRender):
             raise Spotifice.PlayerError(reason="Already playing")
 
     def ensure_provider_bound(self):
-        if not self.provider:
+        if not self.provider or not self.stream_manager:
             raise Spotifice.BadReference(reason="No MediaProvider bound")
 
     # --- RenderConnectivity ---
 
-    def bind_media_provider(self, media_provider, current=None):
+    def bind_media_provider(self, provider, secure_stream_manager, current=None):
+        if provider is None or secure_stream_manager is None:
+            raise Spotifice.BadReference(reason="Invalid provider or session reference")
         try:
-            proxy = media_provider.ice_timeout(500)
-            proxy.ice_ping()
-        except Ice.ConnectionRefusedException as e:
-            raise Spotifice.BadReference(reason=f"MediaProvider not reachable: {e}")
+            valid_provider = provider.ice_timeout(500).ice_isA('::Spotifice::MediaProvider')
+            valid_session = secure_stream_manager.ice_timeout(500).ice_isA(
+                '::Spotifice::SecureStreamManager')
+        except Ice.Exception as e:
+            raise Spotifice.BadReference(reason=f"Provider or session not reachable: {e}")
+        if not valid_provider or not valid_session:
+            raise Spotifice.BadReference(reason="Invalid provider or session reference")
 
-        self.provider = media_provider
-        logger.info(f"Bound to MediaProvider '{id2str(media_provider.ice_getIdentity())}'")
+        # No dejar que una reproducción anterior siga usando otra sesión.
+        if self.player.is_playing():
+            self.stop(current)
+        self.provider = provider
+        self.stream_manager = secure_stream_manager
+        logger.info(f"Bound to MediaProvider '{id2str(provider.ice_getIdentity())}'")
 
     def unbind_media_provider(self, current=None):
         try:
@@ -53,6 +63,7 @@ class MediaRenderI(Spotifice.MediaRender):
             logger.error(f"Unbinding despite stop failure: {e.reason}")
 
         self.provider = None
+        self.stream_manager = None
         logger.info("Unbound MediaProvider")
 
     # --- ContentManager ---
@@ -97,21 +108,20 @@ class MediaRenderI(Spotifice.MediaRender):
         self.ensure_player_stopped()
 
         try:
-            self.provider.open_stream(current.id, self.current_track.id)
-        except Spotifice.BadIdentity as e:
-            logger.error(f"Error starting stream: {e.reason}")
-            raise Spotifice.StreamError(reason="Strean setup failed")
+            self.stream_manager.open_stream(self.current_track.id)
+        except Ice.LocalException as e:
+            raise Spotifice.StreamError(reason=f"Stream setup failed: {e}")
 
-        self.player.play(self.chunk_reader(current.id))
+        self.player.play(self.chunk_reader())
         if not self.player.confirm_play_starts():
             raise Spotifice.PlayerError(reason="Failed to confirm playback")
 
-    def chunk_reader(self, render_id):
-        provider = self.provider
+    def chunk_reader(self):
+        session = self.stream_manager
 
         def read_chunk(chunk_size):
             try:
-                return provider.get_chunk(render_id, chunk_size)
+                return session.get_chunk(chunk_size)
             except Spotifice.IOError as e:
                 logger.error(f"Playback of track '{e.item}' aborted: {e.reason}")
             except Ice.Exception as e:
@@ -120,8 +130,11 @@ class MediaRenderI(Spotifice.MediaRender):
         return read_chunk
 
     def stop(self, current=None):
-        if self.provider and current:
-            self.provider.close_stream(current.id)
+        if self.stream_manager:
+            try:
+                self.stream_manager.close_stream()
+            except Ice.Exception as e:
+                logger.warning(f"Could not close remote stream: {e}")
 
         if not self.player.stop():
             raise Spotifice.PlayerError(reason="Failed to confirm stop")

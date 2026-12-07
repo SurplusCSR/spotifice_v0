@@ -5,7 +5,7 @@ from time import sleep
 
 import Ice
 
-Ice.loadSlice(f'-I{Ice.getSliceDir()} spotifice_v0.ice')
+Ice.loadSlice(f'-I{Ice.getSliceDir()} spotifice_v3.ice')
 import Spotifice  # type: ignore # noqa: E402
 
 
@@ -30,31 +30,26 @@ def main(ic):
     provider = get_proxy(ic, 'Spotifice.MediaProvider.Proxy', Spotifice.MediaProviderPrx)
     render = get_proxy(ic, 'Spotifice.MediaRender.Proxy', Spotifice.MediaRenderPrx)
 
-    print("Fetching all tracks...")
     tracks = provider.get_all_tracks()
-    for t in tracks:
-        print(f"- {t.title}")
-
+    for track in tracks:
+        print(f"- {track.title}")
     if not tracks:
         print("No tracks found.")
         return
 
-    print(f"Requesting info for track {tracks[0].id}")
-    print(f"Track title: {tracks[0].title}")
-
-    render.bind_media_provider(provider)
-    render.stop()
-
-    print("Loading track into MediaRender...")
-    render.load_track(tracks[0].id)
-    render.play()
-    sleep(5)  # Let it play for 5 seconds
-
-    render.stop()
-    render.load_track(tracks[1].id)
-    render.play()
-
-    # track 1 continues playing...
+    # Credenciales de ejemplo del enunciado, no de una cuenta real.
+    session = provider.authenticate(render, 'user', 'secret')
+    try:
+        render.bind_media_provider(provider, session)
+        render.load_track(tracks[0].id)
+        render.play()
+        sleep(5)
+        render.stop()
+    finally:
+        try:
+            render.unbind_media_provider()
+        finally:
+            session.close()
 
 
 if __name__ == '__main__':
