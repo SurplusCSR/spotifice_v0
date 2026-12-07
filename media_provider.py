@@ -14,8 +14,9 @@ from Ice import identityToString as id2str
 
 import metadata
 from gst_transcoder import GstTranscoder
+from finder_topic import get_finder_topic
 
-Ice.loadSlice(f'-I{Ice.getSliceDir()} spotifice_v0.ice')
+Ice.loadSlice(f'-I{Ice.getSliceDir()} spotifice_v5.ice')
 import Spotifice  # type: ignore # noqa: E402
 
 logging.basicConfig(level=logging.INFO)
@@ -87,6 +88,23 @@ class MediaProviderI(Spotifice.MediaProvider):
     def get_track_info(self, track_id, current=None):
         return self.get_track(track_id).info
 
+    # ---- MediaFinder ----
+    def find_track(self, track_id, listener, current=None):
+        track = self.tracks.get(track_id)
+        if track is None or listener is None:
+            return
+        try:
+            # El listener puede pertenecer a un proceso que ya haya terminado.
+            listener = listener.ice_timeout(500)
+            if not listener.ice_isA(Spotifice.MediaFinderListener.ice_staticId()):
+                logger.warning("Invalid MediaFinderListener")
+                return
+            provider = Spotifice.MediaProviderPrx.uncheckedCast(
+                current.adapter.createProxy(current.id))
+            listener.track_found(track.info, provider)
+        except Ice.Exception as e:
+            logger.warning(f"Could not notify finder listener: {e}")
+
     # ---- StreamManager ----
     def open_stream(self, render_id, track_id, current=None):
         str_render_id = id2str(render_id)
@@ -150,10 +168,22 @@ def main(ic):
     logger.info(f"MediaProvider: {proxy}")
 
     adapter.activate()
+    topic = get_finder_topic(ic)
+    if topic is None:
+        logger.warning("IceStorm not configured; track discovery disabled")
+    else:
+        topic.subscribeAndGetPublisher({}, proxy)
+        logger.info("Subscribed to finder topic")
 
-    while not ic.isShutdown():
-        sleep(0.5)
-
+    try:
+        while not ic.isShutdown():
+            sleep(0.5)
+    finally:
+        if topic is not None:
+            try:
+                topic.unsubscribe(proxy)
+            except Ice.Exception as e:
+                logger.warning(f"Could not unsubscribe from finder topic: {e}")
     logger.info("Server shutdown")
 
 

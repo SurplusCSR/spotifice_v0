@@ -29,3 +29,8 @@ endef
 $(eval $(call run_target,render))
 $(eval $(call run_target,provider))
 $(eval $(call run_target,control))
+
+.PHONY: run-icestorm
+run-icestorm:
+	mkdir -p db
+	icebox --Ice.Config=icebox.config
